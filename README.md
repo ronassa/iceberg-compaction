@@ -77,7 +77,7 @@ pub async fn compact_table(
 }
 ```
 
-`compact()` returns `None` when no files are selected. On success, `CompactionResult` contains output data files, input/output file and byte statistics, and the updated table. Types from the pinned Iceberg dependency are available through the `iceberg_compaction_core::iceberg` re-export.
+`compact()` returns `None` when neither delete conversion nor a data rewrite commits. On success, `CompactionResult` contains output data files, input/output file and byte statistics, and the updated table. Types from the pinned Iceberg dependency are available through the `iceberg_compaction_core::iceberg` re-export.
 
 ### Planning strategies
 
@@ -90,13 +90,34 @@ Set `CompactionConfig.planning` to one of these [`CompactionPlanningConfig`](./c
 | `FilesWithDeletes` | Data files with at least `min_delete_file_count_threshold` associated delete files (default: 128). Set it to `1` to select files with any deletes; `0` disables this filter. |
 | `Auto` | The union of small files and files meeting the delete-file threshold, grouped together once. A zero threshold disables that predicate; setting both to zero selects nothing. |
 
-The delete threshold counts **delete files associated with a data file**, not deleted rows or a deletion ratio. All strategies support an optional inclusive `max_file_sequence_number` bound to exclude newer files from a planning run.
+By default, the delete threshold counts **delete files associated with a data file**. `Auto` and `FilesWithDeletes` also accept an explicit `delete_selection`. All strategies support an optional inclusive `max_file_sequence_number` bound to exclude newer files from a planning run.
 
 Grouping is independent of candidate selection:
 
 - `FileGroupScope::Partition` (default) groups each partition separately; `Table` groups the selected files across partitions. Output still follows the table's partition spec.
 - `GroupingStrategy::Single` (default) makes one group per scope. `BinPack(BinPackConfig)` splits candidates into groups with a configurable target size (default: 100 GiB).
-- `GroupFilters` can require a minimum group size or number of data files for `SmallFiles`, `FilesWithDeletes`, and `Auto`.
+- `GroupFilters` can require a minimum group size or number of data files for small-file merges in `SmallFiles` and `Auto`.
+
+### Converting equality deletes before compaction
+
+On Iceberg v2 tables, `Auto` and `FilesWithDeletes` can convert Parquet equality deletes to file-scoped position deletes. This lets the planner select data files by the fraction of rows actually deleted. Conversion is off by default.
+
+```rust
+use iceberg_compaction_core::config::{AutoCompactionConfig, DeleteSelection};
+
+let planning = AutoCompactionConfig {
+    convert_equality_deletes: true,
+    delete_selection: Some(DeleteSelection::DeletedRowRatioPercent(20)),
+    small_file_threshold_bytes: 0,
+    ..Default::default()
+};
+```
+
+With small-file merging disabled, the example leaves a file with 2% deleted rows in place and rewrites a file with 30% deleted rows. Run `cargo test -p iceberg-compaction-core --lib convert_equality_deletes` to exercise this example.
+
+`compact()` scans equality keys and physical positions on the target branch before applying any planning filters, including `max_file_sequence_number`. It merges existing file-scoped Parquet positions and leaves shared position files in place. Ratio selection requires a single file-scoped delete per data file. If any target cannot be covered, the equality delete stays live. A branch conflict triggers a fresh scan within the configured retry limit.
+
+Conversion costs an extra scan and intermediate writes. It commits a separate snapshot, which remains visible even if the subsequent data rewrite fails. When only conversion commits, the result contains the updated table, no output data files, and zero rewrite statistics. `plan_compaction()` stays read-only and plans against the current snapshot.
 
 ### Execution and resource settings
 
@@ -118,7 +139,7 @@ A configured memory pool is shared by concurrent rewrites on the same `DataFusio
 
 ### Workflow and observability
 
-`compact()` manages planning, concurrent rewrites, and a single commit. For caller-controlled scheduling, use:
+`compact()` manages optional delete conversion, planning, concurrent rewrites, and a single commit for the data rewrites. For caller-controlled scheduling, use:
 
 1. `plan_compaction()` to obtain plans.
 2. `rewrite_plan(plan, execution_config, table)` to produce replacement files without committing.

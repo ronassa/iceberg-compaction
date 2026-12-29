@@ -253,6 +253,11 @@ impl Default for FullCompactionConfig {
 #[derive(Debug, Clone, Builder)]
 #[builder(setter(into))]
 pub struct FilesWithDeletesConfig {
+    /// Convert equality deletes in a separate v2 snapshot before managed compaction.
+    /// Applies across the target branch, including files outside the planning filters.
+    #[builder(default)]
+    pub convert_equality_deletes: bool,
+
     /// Overrides `min_delete_file_count_threshold` when set.
     #[builder(default, setter(strip_option))]
     pub delete_selection: Option<DeleteSelection>,
@@ -316,6 +321,11 @@ impl Default for FilesWithDeletesConfig {
 #[derive(Debug, Clone, Builder)]
 #[builder(setter(into))]
 pub struct AutoCompactionConfig {
+    /// Convert equality deletes in a separate v2 snapshot before managed compaction.
+    /// Applies across the target branch, including files outside the planning filters.
+    #[builder(default)]
+    pub convert_equality_deletes: bool,
+
     /// Overrides `min_delete_file_count_threshold`, including its zero-disable behavior.
     #[builder(default, setter(strip_option))]
     pub delete_selection: Option<DeleteSelection>,
@@ -392,6 +402,14 @@ pub enum CompactionPlanningConfig {
 }
 
 impl CompactionPlanningConfig {
+    pub(crate) fn convert_equality_deletes(&self) -> bool {
+        match self {
+            Self::Auto(c) => c.convert_equality_deletes,
+            Self::FilesWithDeletes(c) => c.convert_equality_deletes,
+            Self::Full(_) | Self::SmallFiles(_) => false,
+        }
+    }
+
     /// Returns the inclusive file sequence bound for this planning attempt.
     pub fn max_file_sequence_number(&self) -> Option<i64> {
         match self {
@@ -702,6 +720,7 @@ mod tests {
         assert_eq!(full.max_file_sequence_number, None);
 
         let files_with_deletes = FilesWithDeletesConfig::default();
+        assert!(!files_with_deletes.convert_equality_deletes);
         assert_eq!(files_with_deletes.delete_selection, None);
         assert_eq!(
             files_with_deletes.file_group_scope,
@@ -710,6 +729,7 @@ mod tests {
         assert_eq!(files_with_deletes.max_file_sequence_number, None);
 
         let auto = AutoCompactionConfig::default();
+        assert!(!auto.convert_equality_deletes);
         assert_eq!(auto.delete_selection, None);
         assert_eq!(auto.file_group_scope, FileGroupScope::Partition);
         assert_eq!(auto.max_file_sequence_number, None);

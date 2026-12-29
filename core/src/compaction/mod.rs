@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use backon::{ExponentialBuilder, Retryable};
-use iceberg::spec::{DataFile, MAIN_BRANCH, Snapshot};
+use iceberg::spec::{DataFile, MAIN_BRANCH, ManifestContentType, Snapshot};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::file_writer::location_generator::DefaultLocationGenerator;
@@ -38,6 +38,7 @@ use crate::executor::{
 use crate::file_selection::{FileGroup, FileSelector};
 use crate::{CompactionConfig, CompactionError, CompactionExecutor, Result};
 
+mod convert_equality_deletes;
 mod validator;
 
 const UNASSIGNED_SNAPSHOT_ID: i64 = -1;
@@ -185,7 +186,8 @@ impl CompactionBuilder {
 ///
 /// # Workflows
 ///
-/// **Managed workflow**: [`compact()`](Self::compact) handles planning, execution, and commit atomically.
+/// **Managed workflow**: [`compact()`](Self::compact) optionally converts equality deletes,
+/// then plans and commits data rewrites in a single transaction.
 ///
 /// **Plan-driven workflow**: Caller controls each phase:
 /// 1. [`plan_compaction()`](Self::plan_compaction) → generate plans
@@ -268,6 +270,10 @@ pub struct CompactionResult {
 impl Compaction {
     /// Runs managed compaction: planning, execution, commit, and optional validation.
     ///
+    /// With `convert_equality_deletes`, conversion commits separately before planning.
+    /// If conversion alone changes the table, the result contains the updated table
+    /// with empty data files and zero rewrite statistics.
+    ///
     /// # Returns
     ///
     /// - `Ok(Some(CompactionResult))` if files were compacted
@@ -283,11 +289,22 @@ impl Compaction {
         if let Some(config) = &self.config {
             let overall_start_time = std::time::Instant::now();
 
+            let converted = if config.planning.convert_equality_deletes() {
+                // Reject invalid selection thresholds before making any changes.
+                crate::file_selection::PlanStrategy::try_from(&config.planning)?;
+                self.convert_equality_deletes(&config.execution).await?
+            } else {
+                None
+            };
+
             // 1. Get all compaction plans
             let plans = self.plan_compaction().await?;
 
             if plans.is_empty() {
-                return Ok(None);
+                return Ok(converted.map(|table| CompactionResult {
+                    table: Some(table),
+                    ..Default::default()
+                }));
             }
 
             let table = self.catalog.load_table(&self.table_ident).await?;
@@ -779,7 +796,8 @@ impl Compaction {
 /// and therefore cannot be reused here.
 const MANIFEST_LOAD_CONCURRENCY: usize = 16;
 
-/// Resolves the `wanted` data file paths to their `DataFile` records in `snapshot`.
+/// Resolves live file paths in data or delete manifests. Path alone identifies
+/// a delete file only for v2, where there are no shared Puffin blobs.
 ///
 /// # Performance
 ///
@@ -798,9 +816,10 @@ const MANIFEST_LOAD_CONCURRENCY: usize = 16;
 /// # Errors
 ///
 /// Returns error if manifest list or manifest loading fails.
-async fn resolve_data_files_by_path(
+async fn resolve_files_by_path(
     snapshot: &Arc<Snapshot>,
     table: &Table,
+    content: ManifestContentType,
     wanted: &HashSet<&str>,
 ) -> Result<HashMap<String, DataFile>> {
     use futures::StreamExt;
@@ -821,7 +840,12 @@ async fn resolve_data_files_by_path(
     // Cloning is cheap: `FileIO` is a handle, and this list is one entry per manifest, not
     // per data file.
     let file_io = table.file_io().clone();
-    let manifest_files = manifest_list.entries().to_vec();
+    let manifest_files: Vec<_> = manifest_list
+        .entries()
+        .iter()
+        .filter(|manifest| manifest.content == content)
+        .cloned()
+        .collect();
     let mut manifests = futures::stream::iter(manifest_files)
         .map(|manifest_file| {
             let file_io = file_io.clone();
@@ -833,7 +857,7 @@ async fn resolve_data_files_by_path(
     while let Some(manifest) = manifests.next().await {
         let manifest = manifest?;
         for entry in manifest.entries() {
-            if !entry.is_alive() || entry.content_type() != iceberg::spec::DataContentType::Data {
+            if !entry.is_alive() {
                 continue;
             }
             let path = entry.data_file().file_path();
@@ -983,9 +1007,13 @@ impl CommitManager {
         // 2. Resolve just those paths against the snapshot. Scanning for the batch's own
         //    inputs keeps this `O(batch)`; loading the whole snapshot made commit memory
         //    scale with total table size and OOM-killed large tables.
-        let resolved =
-            resolve_data_files_by_path(snapshot, &table, &input_paths.iter().copied().collect())
-                .await?;
+        let resolved = resolve_files_by_path(
+            snapshot,
+            &table,
+            ManifestContentType::Data,
+            &input_paths.iter().copied().collect(),
+        )
+        .await?;
 
         // 3. Collect rewritten data files (to be replaced), preserving plan order and
         //    silently skipping paths that are no longer present in the snapshot.
@@ -1619,7 +1647,8 @@ mod tests {
         RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_FIELD_ID_ROW_ID,
     };
     use iceberg::spec::{
-        DataFile, FormatVersion, MAIN_BRANCH, NestedField, NullOrder, PrimitiveType, Schema, Type,
+        DataFile, FormatVersion, MAIN_BRANCH, ManifestContentType, NestedField, NullOrder,
+        PrimitiveType, Schema, Type,
     };
     use iceberg::table::Table;
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -1650,8 +1679,7 @@ mod tests {
         UNASSIGNED_SNAPSHOT_ID,
     };
     use crate::compaction::{
-        CompactionBuilder, CompactionPlanner, conflicting_data_file_paths,
-        resolve_data_files_by_path,
+        CompactionBuilder, CompactionPlanner, conflicting_data_file_paths, resolve_files_by_path,
     };
     use crate::config::{
         CompactionConfigBuilder, CompactionExecutionConfigBuilder, CompactionPlanningConfig,
@@ -1660,6 +1688,7 @@ mod tests {
     use crate::executor::{ExecutorType, RewriteFilesStat};
     use crate::file_selection::FileGroup;
 
+    mod convert_equality_deletes;
     mod file_group_scope;
     mod skip_conflicts;
 
@@ -2555,7 +2584,7 @@ mod tests {
         let mut wanted: HashSet<&str> = requested.iter().map(String::as_str).collect();
         wanted.insert("s3://nonexistent/file.parquet");
 
-        let resolved = resolve_data_files_by_path(snapshot, &table, &wanted)
+        let resolved = resolve_files_by_path(snapshot, &table, ManifestContentType::Data, &wanted)
             .await
             .unwrap();
 
@@ -2596,9 +2625,14 @@ mod tests {
                 .build(),
         );
 
-        let resolved = resolve_data_files_by_path(&bogus_snapshot, &env.table, &HashSet::new())
-            .await
-            .unwrap();
+        let resolved = resolve_files_by_path(
+            &bogus_snapshot,
+            &env.table,
+            ManifestContentType::Data,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
 
         assert!(resolved.is_empty());
     }
@@ -2613,7 +2647,7 @@ mod tests {
     /// tombstone, deliberately rather than mirroring the two-separate-manifests shape the doc
     /// comment above describes. Two reasons:
     ///
-    /// - `resolve_data_files_by_path` only re-checks its `resolved.len() == wanted.len()` early
+    /// - `resolve_files_by_path` only re-checks its `resolved.len() == wanted.len()` early
     ///   exit *between* manifests, not between entries within one (`core/src/compaction/mod.rs`,
     ///   the `while let Some(manifest) = manifests.next().await` loop). With one path spread
     ///   across two manifests loaded concurrently via `buffer_unordered`, whichever manifest
@@ -2751,7 +2785,7 @@ mod tests {
         );
 
         let wanted: HashSet<&str> = std::iter::once(shared_path.as_str()).collect();
-        let resolved = resolve_data_files_by_path(&snapshot, table, &wanted)
+        let resolved = resolve_files_by_path(&snapshot, table, ManifestContentType::Data, &wanted)
             .await
             .unwrap();
 

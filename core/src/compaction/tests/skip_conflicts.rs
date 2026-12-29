@@ -71,14 +71,14 @@ use crate::file_selection::{FileGroup, FileSelector};
 
 type UpdateHook = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-enum UpdateBehavior {
+pub(super) enum UpdateBehavior {
     Delegate,
     AlwaysConflict,
 }
 
 /// Wraps the memory catalog to inject a concurrent writer, or a permanent catalog conflict,
 /// into `update_table`.
-struct InterceptingCatalog {
+pub(super) struct InterceptingCatalog {
     inner: Arc<MemoryCatalog>,
     behavior: UpdateBehavior,
     before_first_update: Mutex<Option<UpdateHook>>,
@@ -94,7 +94,7 @@ impl std::fmt::Debug for InterceptingCatalog {
 }
 
 impl InterceptingCatalog {
-    fn new(
+    pub(super) fn new(
         inner: Arc<MemoryCatalog>,
         behavior: UpdateBehavior,
         before_first_update: Option<UpdateHook>,
@@ -107,7 +107,7 @@ impl InterceptingCatalog {
         })
     }
 
-    fn update_calls(&self) -> usize {
+    pub(super) fn update_calls(&self) -> usize {
         self.update_calls.load(Ordering::SeqCst)
     }
 
@@ -210,7 +210,7 @@ impl Catalog for InterceptingCatalog {
     }
 }
 
-async fn create_env(
+pub(super) async fn create_env(
     format_version: FormatVersion,
     partitioned_by_name: bool,
     properties: &[(&str, &str)],
@@ -271,7 +271,7 @@ async fn create_env(
     }
 }
 
-async fn latest(env: &TestEnv) -> Table {
+pub(super) async fn latest(env: &TestEnv) -> Table {
     env.catalog.load_table(&env.table_ident).await.unwrap()
 }
 
@@ -317,7 +317,7 @@ fn partition_key_for(table: &Table, name: &str) -> Option<PartitionKey> {
     })
 }
 
-fn rolling_writer_builder(
+pub(super) fn rolling_writer_builder(
     table: &Table,
     warehouse_location: &str,
     schema: Arc<Schema>,
@@ -349,7 +349,7 @@ fn rows_batch(schema: &Schema, rows: &[(i32, &str)]) -> RecordBatch {
 }
 
 /// On a partitioned table all rows must share one name, which is the partition value.
-async fn write_data_file(
+pub(super) async fn write_data_file(
     table: &Table,
     warehouse_location: &str,
     rows: &[(i32, &str)],
@@ -376,7 +376,7 @@ async fn write_data_file(
 }
 
 /// `deletes` are `(data file, position)` pairs; the partition is that of the data files.
-async fn write_position_delete_file(
+pub(super) async fn write_position_delete_file(
     table: &Table,
     warehouse_location: &str,
     partition_name: &str,
@@ -408,7 +408,7 @@ async fn write_position_delete_file(
 /// Deletes every row whose `name` is in `names`, from the data files that are older. On a
 /// partitioned table the delete is scoped to the partition of the default spec whose value is
 /// the one name in `names`.
-async fn write_equality_delete_file(
+pub(super) async fn write_equality_delete_file(
     table: &Table,
     warehouse_location: &str,
     names: &[&str],
@@ -477,7 +477,7 @@ async fn commit_deletion_vectors(
 }
 
 /// Full rows (every column), sorted, so that duplicated or missing rows show up.
-async fn scan_rows_at(table: &Table, snapshot_id: i64) -> Vec<String> {
+pub(super) async fn scan_rows_at(table: &Table, snapshot_id: i64) -> Vec<String> {
     let batches: Vec<RecordBatch> = table
         .scan()
         .snapshot_id(snapshot_id)
@@ -520,7 +520,7 @@ async fn scan_rows(table: &Table) -> Vec<String> {
     scan_rows_at(table, current_snapshot_id(table)).await
 }
 
-async fn live_files_at(table: &Table, snapshot_id: i64) -> Vec<DataFile> {
+pub(super) async fn live_files_at(table: &Table, snapshot_id: i64) -> Vec<DataFile> {
     let snapshot = table.metadata().snapshot_by_id(snapshot_id).unwrap();
     let manifest_list = table
         .object_cache()
@@ -616,7 +616,7 @@ fn build_compaction(
     .build()
 }
 
-fn fast_retry_config(max_retries: u32) -> CommitManagerRetryConfig {
+pub(super) fn fast_retry_config(max_retries: u32) -> CommitManagerRetryConfig {
     CommitManagerRetryConfig {
         max_retries,
         retry_initial_delay: std::time::Duration::from_millis(1),
