@@ -17,14 +17,13 @@
 //! Convert v2 equality deletes before the managed workflow selects data files.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use backon::{ExponentialBuilder, Retryable};
 use datafusion::arrow::array::{Array, Int64Array};
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::ErrorKind;
 use iceberg::arrow::ArrowReader;
-use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
 use iceberg::scan::FileScanTask;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType, PartitionKey,
@@ -43,12 +42,14 @@ use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use uuid::Uuid;
 
 use self::catalog::ConversionCatalog;
+use self::keys::EqualityKeys;
 use super::{Compaction, resolve_files_by_path};
 use crate::config::CompactionExecutionConfig;
 use crate::file_selection::FileSelector;
 use crate::{CompactionError, Result};
 
 mod catalog;
+mod keys;
 
 impl Compaction {
     pub(super) async fn convert_equality_deletes(
@@ -60,14 +61,21 @@ impl Compaction {
             .with_min_delay(retry.retry_initial_delay)
             .with_max_delay(retry.retry_max_delay)
             .with_max_times(retry.max_retries as usize);
-        (|| self.convert_once(execution))
+        let table_uuid = OnceLock::new();
+        (|| self.convert_once(execution, &table_uuid))
             .retry(backoff)
             .when(|e| matches!(e, CompactionError::Iceberg(e) if e.kind() == ErrorKind::CatalogCommitConflicts))
             .await
     }
 
-    async fn convert_once(&self, execution: &CompactionExecutionConfig) -> Result<Option<Table>> {
+    async fn convert_once(
+        &self,
+        execution: &CompactionExecutionConfig,
+        table_uuid: &OnceLock<Uuid>,
+    ) -> Result<Option<Table>> {
         let table = self.catalog.load_table(&self.table_ident).await?;
+        let table_uuid = *table_uuid.get_or_init(|| table.metadata().uuid());
+        catalog::check_uuid(&table, table_uuid)?;
         if table.metadata().format_version() != FormatVersion::V2 {
             return Ok(None);
         }
@@ -75,6 +83,7 @@ impl Compaction {
             return Ok(None);
         };
         let snapshot_id = snapshot.snapshot_id();
+        catalog::check_reference(&table, &self.to_branch, snapshot_id)?;
         // Iceberg attaches applicable deletes by partition, spec and data sequence.
         // This must be the complete scan, before even the file sequence bound.
         let tasks = conversion_tasks(FileSelector::scan_data_files(&table, snapshot_id).await?);
@@ -98,13 +107,16 @@ impl Compaction {
             )));
         }
 
-        // Clones share the reader's equality-delete cache across data files.
         let batch_size = execution.max_record_batch_rows.max(1);
-        let reader = table.reader_builder().with_batch_size(batch_size).build();
         let writers = position_writer_builder(&table, execution)?;
         let mut added = Vec::new();
-        for task in tasks {
-            added.extend(write_positions(reader.clone(), task, &writers, batch_size).await?);
+        // Drop decoded keys after the group and position bitmaps after each file.
+        for group in FileSelector::group_by_equality_deletes(tasks) {
+            let keys = EqualityKeys::load(&table, &group[0], batch_size).await?;
+            for task in group {
+                let reader = table.reader_builder().with_batch_size(batch_size).build();
+                added.extend(write_positions(reader, task, &keys, &writers, batch_size).await?);
+            }
         }
 
         // No delete is retired until every scan and write has succeeded.
@@ -122,7 +134,7 @@ impl Compaction {
             inner: self.catalog.as_ref(),
             branch: &self.to_branch,
             snapshot_id,
-            table_uuid: table.metadata().uuid(),
+            table_uuid,
         };
         Ok(Some(txn.commit(&catalog).await?))
     }
@@ -198,12 +210,12 @@ fn position_writer_builder(
     ))
 }
 
-/// The reader applies null-safe equality predicates and any file-scoped positions.
-/// Projecting only `_pos` reads the predicate keys and returns physical ordinals
-/// of survivors. Their gaps give the sorted union, including leading/trailing deletes.
+/// Apply file-scoped positions in the reader and equality keys after projection.
+/// Gaps between surviving ordinals give their sorted, deduplicated union.
 async fn write_positions(
     reader: ArrowReader,
     mut task: FileScanTask,
+    keys: &EqualityKeys,
     writers: &impl IcebergWriterBuilder<Vec<PositionDeleteInput>>,
     batch_size: usize,
 ) -> Result<Vec<DataFile>> {
@@ -227,7 +239,9 @@ async fn write_positions(
     let key = PartitionKey::new(spec.clone(), task.schema.clone(), partition);
     let mut writer = writers.build(Some(key)).await?;
 
-    task.project_field_ids = vec![RESERVED_FIELD_ID_POS];
+    task.deletes
+        .retain(|d| d.file_type == DataContentType::PositionDeletes);
+    task.project_field_ids.clone_from(&keys.projection);
     let mut batches = reader.read(stream::iter([Ok(task)]).boxed())?.stream();
     let mut next = 0;
     let mut pending = Vec::new();
@@ -248,9 +262,12 @@ async fn write_positions(
             .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
             .filter(|array| array.null_count() == 0)
             .ok_or_else(|| invalid("expected non-null physical positions"))?;
-        for &pos in positions.values() {
+        for (&pos, deleted) in positions.values().iter().zip(keys.matches(&batch)?) {
             if pos < next || pos >= rows {
                 return Err(invalid("unordered or out-of-range physical position"));
+            }
+            if deleted {
+                continue;
             }
             if pos > next {
                 write_gap(next..pos).await?;

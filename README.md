@@ -115,7 +115,11 @@ let planning = AutoCompactionConfig {
 
 With small-file merging disabled, the example leaves a file with 2% deleted rows in place and rewrites a file with 30% deleted rows. Run `cargo test -p iceberg-compaction-core --lib convert_equality_deletes` to exercise this example.
 
-`compact()` scans equality keys and physical positions on the target branch before applying any planning filters, including `max_file_sequence_number`. It merges existing file-scoped Parquet positions and leaves shared position files in place. Ratio selection requires a single file-scoped delete per data file. If any target cannot be covered, the equality delete stays live. A branch conflict triggers a fresh scan within the configured retry limit.
+`compact()` scans equality keys and physical positions on the target branch before applying any planning filters, including `max_file_sequence_number`. It merges existing file-scoped Parquet positions and leaves shared position files in place. Ratio selection requires a single file-scoped delete per data file. If any target cannot be covered, the equality delete stays live.
+
+Conversion compares keys after Iceberg applies schema promotions and fills missing identity partition columns. It holds decoded keys for one set of applicable equality delete files at a time and position bitmaps for one data file. The largest such key set must fit in memory outside the DataFusion pool.
+
+A branch conflict triggers a fresh scan within the retry limit. Conversion stops if the table UUID changes. The pinned Iceberg writer resets reference settings on rewrite, so conversion rejects tags and branches with custom retention before writing.
 
 Conversion costs an extra scan and intermediate writes. It commits a separate snapshot, which remains visible even if the subsequent data rewrite fails. When only conversion commits, the result contains the updated table, no output data files, and zero rewrite statistics. `plan_compaction()` stays read-only and plans against the current snapshot.
 

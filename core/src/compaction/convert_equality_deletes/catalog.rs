@@ -18,11 +18,47 @@
 
 use std::collections::HashMap;
 
-use iceberg::spec::FormatVersion;
+use iceberg::spec::{FormatVersion, SnapshotReference, SnapshotRetention};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, ErrorKind, Namespace, NamespaceIdent, TableCommit, TableCreation, TableIdent,
 };
+
+pub(super) fn check_uuid(table: &Table, expected: uuid::Uuid) -> iceberg::Result<()> {
+    if table.metadata().uuid() != expected {
+        return Err(iceberg::Error::new(
+            ErrorKind::PreconditionFailed,
+            format!(
+                "Table {} was replaced during equality delete conversion",
+                table.identifier()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The pinned rewrite action always emits a default branch reference. Its
+/// public API exposes only the referenced snapshot, so probe the metadata
+/// builder: setting the same reference at the same head must be a no-op.
+pub(super) fn check_reference(table: &Table, branch: &str, head: i64) -> iceberg::Result<()> {
+    let reference = SnapshotReference::new(head, SnapshotRetention::branch(None, None, None));
+    let probe = table
+        .metadata()
+        .clone()
+        .into_builder(None)
+        .set_ref(branch, reference)?
+        .build()?;
+    if !probe.changes.is_empty() {
+        return Err(iceberg::Error::new(
+            ErrorKind::FeatureUnsupported,
+            format!(
+                "Cannot safely convert equality deletes on {} reference '{branch}': the Iceberg rewrite would overwrite a tag or custom branch retention",
+                table.identifier()
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Iceberg refreshes the table inside every commit attempt. Check that refresh
 /// against the scan, then let the catalog atomically check the same branch head
@@ -40,12 +76,7 @@ impl Catalog for ConversionCatalog<'_> {
     async fn load_table(&self, ident: &TableIdent) -> iceberg::Result<Table> {
         let table = self.inner.load_table(ident).await?;
         let metadata = table.metadata();
-        if metadata.uuid() != self.table_uuid {
-            return Err(iceberg::Error::new(
-                ErrorKind::PreconditionFailed,
-                format!("Table {ident} was replaced during equality delete conversion"),
-            ));
-        }
+        check_uuid(&table, self.table_uuid)?;
         let head = metadata
             .snapshot_for_ref(self.branch)
             .map(|s| s.snapshot_id());
@@ -59,6 +90,7 @@ impl Catalog for ConversionCatalog<'_> {
                 ),
             ));
         }
+        check_reference(&table, self.branch, self.snapshot_id)?;
         Ok(table)
     }
 

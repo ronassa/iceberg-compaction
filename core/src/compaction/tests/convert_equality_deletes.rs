@@ -439,3 +439,320 @@ async fn shared_positions_survive_and_unmatched_keys_produce_no_file() {
     assert_eq!(single.record_count(), 1);
     assert_eq!(scan_rows_at(&after, id).await, vec!["3|z", "5|z"]);
 }
+
+async fn set_nullable_schema(env: &TestEnv, table: &Table, id_type: PrimitiveType) -> Table {
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::optional(1, "id", Type::Primitive(id_type)).into(),
+            NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+        ])
+        .build()
+        .unwrap();
+    let metadata = table
+        .metadata()
+        .clone()
+        .into_builder(None)
+        .add_schema(schema)
+        .unwrap()
+        .set_current_schema(iceberg::spec::TableMetadataBuilder::LAST_ADDED)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    skip_conflicts::register_metadata(env, table, metadata).await
+}
+
+async fn delete_ids(
+    env: &TestEnv,
+    table: &Table,
+    name: &str,
+    ids: datafusion::arrow::array::ArrayRef,
+) -> Vec<DataFile> {
+    let schema = table.metadata().current_schema().clone();
+    let keys = Schema::builder()
+        .with_fields(vec![schema.field_by_id(1).unwrap().clone()])
+        .build()
+        .unwrap();
+    let mut writer = EqualityDeleteFileWriterBuilder::new(
+        rolling_writer_builder(table, &env.warehouse_location, Arc::new(keys)),
+        EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap(),
+    )
+    .build(skip_conflicts::partition_key_for(table, name))
+    .await
+    .unwrap();
+    let names = StringArray::from(vec![name; ids.len()]);
+    writer
+        .write(
+            RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                ids,
+                Arc::new(names),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    writer.close().await.unwrap()
+}
+
+#[tokio::test]
+async fn conversion_compares_promoted_keys_without_narrowing_delete_literals() {
+    let env = create_test_env().await;
+    let file = write_data_file(&env.table, &env.warehouse_location, &[
+        (1, "a"),
+        (2, "b"),
+        (3, "c"),
+    ])
+    .await;
+    let path = file.file_path().to_owned();
+    let data = append_and_commit(&env.table, env.catalog.as_ref(), vec![file]).await;
+    let evolved = set_nullable_schema(&env, &data, PrimitiveType::Long).await;
+    let deletes = delete_ids(
+        &env,
+        &evolved,
+        "",
+        Arc::new(Int64Array::from(vec![2, i64::MAX])),
+    )
+    .await;
+    append_and_commit(&evolved, env.catalog.as_ref(), deletes).await;
+
+    let after = convert_only(&env)
+        .compact()
+        .await
+        .unwrap()
+        .unwrap()
+        .table
+        .unwrap();
+    let id = after.metadata().current_snapshot_id().unwrap();
+    assert_eq!(
+        positions(&after, id).await,
+        HashMap::from([(path, vec![1])])
+    );
+    assert_eq!(scan_rows_at(&after, id).await, vec!["1|a", "3|c"]);
+}
+
+#[tokio::test]
+async fn conversion_reads_omitted_identity_values_from_partition_metadata() {
+    let env = create_env(FormatVersion::V2, true, &[]).await;
+    // A nullable partition column can be omitted from a migrated Parquet file.
+    let table = &set_nullable_schema(&env, &env.table, PrimitiveType::Int).await;
+    let schema = table.metadata().current_schema();
+    let physical = Arc::new(
+        Schema::builder()
+            .with_fields(vec![schema.field_by_id(1).unwrap().clone()])
+            .build()
+            .unwrap(),
+    );
+    let mut writer = DataFileWriterBuilder::new(rolling_writer_builder(
+        table,
+        &env.warehouse_location,
+        physical.clone(),
+    ))
+    .build(skip_conflicts::partition_key_for(table, "eu"))
+    .await
+    .unwrap();
+    writer
+        .write(
+            RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&physical).unwrap()), vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let files = writer.close().await.unwrap();
+    let path = files[0].file_path().to_owned();
+    let data = append_and_commit(table, env.catalog.as_ref(), files).await;
+    let eq = write_equality_delete_file(&data, &env.warehouse_location, &["eu"]).await;
+    append_and_commit(&data, env.catalog.as_ref(), vec![eq]).await;
+    let after = convert_only(&env)
+        .compact()
+        .await
+        .unwrap()
+        .unwrap()
+        .table
+        .unwrap();
+    let id = after.metadata().current_snapshot_id().unwrap();
+    assert_eq!(
+        positions(&after, id).await,
+        HashMap::from([(path, vec![0, 1])])
+    );
+}
+
+#[tokio::test]
+async fn table_rewrite_applies_null_delete_only_to_its_partition() {
+    use crate::config::{FileGroupScope, FullCompactionConfig};
+    let env = create_env(FormatVersion::V2, true, &[]).await;
+    let table = set_nullable_schema(&env, &env.table, PrimitiveType::Int).await;
+    let schema = table.metadata().current_schema().clone();
+    let mut files = Vec::new();
+    for name in ["a", "b"] {
+        let mut writer = DataFileWriterBuilder::new(rolling_writer_builder(
+            &table,
+            &env.warehouse_location,
+            schema.clone(),
+        ))
+        .build(skip_conflicts::partition_key_for(&table, name))
+        .await
+        .unwrap();
+        writer
+            .write(
+                RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), vec![
+                    Arc::new(Int32Array::from(vec![None, Some(1)])),
+                    Arc::new(StringArray::from(vec![name; 2])),
+                ])
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        files.extend(writer.close().await.unwrap());
+    }
+    let data = append_and_commit(&table, env.catalog.as_ref(), files).await;
+    let deletes = delete_ids(&env, &data, "a", Arc::new(Int32Array::from(vec![None]))).await;
+    append_and_commit(&data, env.catalog.as_ref(), deletes).await;
+    let compaction = conversion(
+        &env,
+        CompactionPlanningConfig::Full(FullCompactionConfig {
+            file_group_scope: FileGroupScope::Table,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(compaction.plan_compaction().await.unwrap().len(), 1);
+    let result = compaction.compact().await.unwrap().unwrap();
+    assert_eq!(result.stats.input_equality_delete_file_count, 1);
+    let after = result.table.unwrap();
+    assert_eq!(
+        scan_rows_at(&after, after.metadata().current_snapshot_id().unwrap()).await,
+        vec!["1|a", "1|b", "|b"]
+    );
+}
+
+#[tokio::test]
+async fn outer_retry_rejects_recreated_table() {
+    let env = create_env(FormatVersion::V2, false, &[(
+        "commit.retry.num-retries",
+        "0",
+    )])
+    .await;
+    let wh = &env.warehouse_location;
+    let file = write_data_file(&env.table, wh, &[(1, "a")]).await;
+    let data = append_and_commit(&env.table, env.catalog.as_ref(), vec![file]).await;
+    let eq = write_equality_delete_file(&data, wh, &["a"]).await;
+    append_and_commit(&data, env.catalog.as_ref(), vec![eq]).await;
+    let inner = env.catalog.clone();
+    let ident = env.table_ident.clone();
+    let hook = Box::pin(async move {
+        inner.drop_table(&ident).await.unwrap();
+        create_table(inner.as_ref(), &ident).await;
+    });
+    let catalog = InterceptingCatalog::new(
+        env.catalog.clone(),
+        UpdateBehavior::AlwaysConflict,
+        Some(hook),
+    );
+    let mut compaction = convert_only(&env);
+    compaction.catalog = catalog.clone();
+    assert!(
+        matches!(compaction.compact().await, Err(CompactionError::Iceberg(e)) if e.kind() == iceberg::ErrorKind::PreconditionFailed)
+    );
+    assert_eq!(catalog.update_calls(), 1);
+    assert_eq!(latest(&env).await.metadata().current_snapshot_id(), None);
+}
+
+#[tokio::test]
+async fn conversion_never_replaces_a_tag_or_custom_retention_policy() {
+    use iceberg::spec::{SnapshotReference, SnapshotRetention};
+    let env = create_test_env().await;
+    let wh = &env.warehouse_location;
+    let file = write_data_file(&env.table, wh, &[(1, "a")]).await;
+    let data = append_and_commit(&env.table, env.catalog.as_ref(), vec![file]).await;
+    let eq = write_equality_delete_file(&data, wh, &["a"]).await;
+    let table = append_and_commit(&data, env.catalog.as_ref(), vec![eq]).await;
+    let id = table.metadata().current_snapshot_id().unwrap();
+    let metadata = table
+        .metadata()
+        .clone()
+        .into_builder(None)
+        .set_ref(
+            "tag",
+            SnapshotReference::new(id, SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            }),
+        )
+        .unwrap()
+        .set_ref(
+            "retained",
+            SnapshotReference::new(
+                id,
+                SnapshotRetention::branch(Some(5), Some(10000), Some(20000)),
+            ),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    let before = skip_conflicts::register_metadata(&env, &table, metadata).await;
+    for branch in ["tag", "retained"] {
+        let mut compaction = convert_only(&env);
+        compaction.to_branch = branch.into();
+        assert!(
+            matches!(compaction.compact().await, Err(CompactionError::Iceberg(e)) if e.kind() == iceberg::ErrorKind::FeatureUnsupported)
+        );
+        assert_eq!(latest(&env).await.metadata(), before.metadata());
+    }
+}
+
+#[tokio::test]
+async fn conversion_shares_keys_only_within_each_applicable_delete_set() {
+    use crate::file_selection::FileSelector;
+
+    let env = create_env(FormatVersion::V2, true, &[]).await;
+    let wh = &env.warehouse_location;
+    let mut files = Vec::new();
+    let mut expected = HashMap::new();
+    for (key, name) in [(1, "a"), (2, "b"), (3, "c")] {
+        for _ in 0..2 {
+            let file = write_data_file(&env.table, wh, &[
+                (1, name),
+                (2, name),
+                (3, name),
+                (4, name),
+            ])
+            .await;
+            expected.insert(file.file_path().to_owned(), vec![key - 1]);
+            files.push(file);
+        }
+    }
+    let data = append_and_commit(&env.table, env.catalog.as_ref(), files.clone()).await;
+    let mut deletes = Vec::new();
+    for (key, name) in [(1, "a"), (2, "b"), (3, "c")] {
+        deletes.extend(delete_ids(&env, &data, name, Arc::new(Int32Array::from(vec![key]))).await);
+    }
+    // This bitmap belongs to one file even though the two files share keys.
+    deletes.push(write_position_delete_file(&data, wh, "a", &[(&files[0], 3)]).await);
+    expected.get_mut(files[0].file_path()).unwrap().push(3);
+    let before = append_and_commit(&data, env.catalog.as_ref(), deletes).await;
+    let tasks =
+        FileSelector::scan_data_files(&before, before.metadata().current_snapshot_id().unwrap())
+            .await
+            .unwrap();
+    let groups = FileSelector::group_by_equality_deletes(tasks)
+        .map(|tasks| {
+            (
+                tasks.len(),
+                FileGroup::new(tasks).equality_delete_files.len(),
+            )
+        })
+        .collect_vec();
+    assert_eq!(groups, vec![(2, 1); 3]);
+    let after = convert_only(&env)
+        .compact()
+        .await
+        .unwrap()
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(
+        positions(&after, after.metadata().current_snapshot_id().unwrap()).await,
+        expected
+    );
+}

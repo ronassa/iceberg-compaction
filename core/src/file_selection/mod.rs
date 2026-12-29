@@ -16,7 +16,9 @@
 
 use futures::stream::TryStreamExt;
 use iceberg::scan::FileScanTask;
+use iceberg::spec::DataContentType;
 use iceberg::table::Table;
+use itertools::Itertools;
 
 use crate::Result;
 
@@ -32,6 +34,24 @@ pub use strategy::{FileGroup, PlanStrategy, PlanStrategyOptions};
 pub struct FileSelector;
 
 impl FileSelector {
+    /// Keep the scan's per-file equality delete scope when sharing key indexes
+    /// or joining a group of data files against one set of delete files.
+    pub(crate) fn group_by_equality_deletes(
+        tasks: Vec<FileScanTask>,
+    ) -> impl Iterator<Item = Vec<FileScanTask>> {
+        tasks
+            .into_iter()
+            .into_group_map_by(|task| {
+                task.deletes
+                    .iter()
+                    .filter(|d| d.file_type == DataContentType::EqualityDeletes)
+                    .map(|d| d.file_path.clone())
+                    .sorted_unstable()
+                    .collect_vec()
+            })
+            .into_values()
+    }
+
     /// Validates file sequence metadata before bounded planning filters run.
     pub(crate) fn validate_file_sequence_numbers(data_files: &[FileScanTask]) -> Result<()> {
         if let Some(task) = data_files

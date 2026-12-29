@@ -39,6 +39,7 @@ use super::{CompactionExecutor, RewriteFilesStat};
 use crate::CompactionError;
 use crate::config::{CompactionExecutionConfig, DataFileNaming};
 use crate::error::Result;
+use crate::file_selection::{FileGroup, FileSelector};
 pub mod datafusion_processor;
 use super::{RewriteFilesRequest, RewriteFilesResponse};
 pub mod file_scan_task_table_provider;
@@ -122,21 +123,57 @@ impl DataFusionExecutor {
 
 #[async_trait]
 impl CompactionExecutor for DataFusionExecutor {
-    async fn rewrite_files(&self, request: RewriteFilesRequest) -> Result<RewriteFilesResponse> {
+    async fn rewrite_files(
+        &self,
+        mut request: RewriteFilesRequest,
+    ) -> Result<RewriteFilesResponse> {
+        let group = std::mem::replace(&mut request.file_group, FileGroup::empty());
+        let mut stats = RewriteFilesStat::default();
+        stats.record_input(&group);
+
+        // The SQL anti-join sees every delete registered for its inputs. Within
+        // one partition the sequence condition suffices. Across partitions or
+        // specs, only pool tasks that Iceberg assigned the same equality files.
+        let mixed = !group.equality_delete_files.is_empty()
+            && group.data_files.windows(2).any(|pair| {
+                pair[0].partition != pair[1].partition
+                    || pair[0].partition_spec != pair[1].partition_spec
+            });
+        let mut data_files = Vec::new();
+        if mixed {
+            for tasks in FileSelector::group_by_equality_deletes(group.data_files) {
+                let mut scoped = FileGroup::new(tasks);
+                scoped.executor_parallelism =
+                    group.executor_parallelism.min(scoped.data_file_count);
+                scoped.output_parallelism = group.output_parallelism.min(scoped.data_file_count);
+                data_files.extend(self.rewrite_group(&request, scoped).await?);
+            }
+        } else {
+            data_files = self.rewrite_group(&request, group).await?;
+        }
+        stats.record_output(&data_files);
+        Ok(RewriteFilesResponse { data_files, stats })
+    }
+}
+
+impl DataFusionExecutor {
+    async fn rewrite_group(
+        &self,
+        request: &RewriteFilesRequest,
+        file_group: FileGroup,
+    ) -> Result<Vec<DataFile>> {
         let RewriteFilesRequest {
             file_io,
             schema,
-            file_group,
             execution_config,
             partition_spec,
             metrics_recorder,
             location_generator,
             sort_order,
             format_version,
+            ..
         } = request;
-        let mut stats = RewriteFilesStat::default();
-        stats.record_input(&file_group);
-        let sort_order_id = sort_order.clone().map(|sort_order| sort_order.id as i32);
+        let sort_order_id = sort_order.as_ref().map(|sort_order| sort_order.id as i32);
 
         // Extract parallelism before file_group is moved
         let executor_parallelism = file_group.executor_parallelism;
@@ -144,12 +181,12 @@ impl CompactionExecutor for DataFusionExecutor {
 
         let datafusion_task_ctx = DataFusionTaskContext::builder()?
             .with_schema(schema.clone())
-            .with_format_version(format_version)
+            .with_format_version(*format_version)
             .with_input_data_files(file_group)
             .with_sort_order(sort_order.clone())
             .with_partition_spec(partition_spec.clone())
             .build()?;
-        let shared_runtime = self.shared_runtime_env(&execution_config)?;
+        let shared_runtime = self.shared_runtime_env(execution_config)?;
         let (batches, input_schema) = DatafusionProcessor::new(
             execution_config.clone(),
             executor_parallelism,
@@ -233,12 +270,7 @@ impl CompactionExecutor for DataFusionExecutor {
             .flatten()
             .collect();
 
-        stats.record_output(&output_data_files);
-
-        Ok(RewriteFilesResponse {
-            data_files: output_data_files,
-            stats,
-        })
+        Ok(output_data_files)
     }
 }
 

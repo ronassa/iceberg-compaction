@@ -280,18 +280,24 @@ pub(super) async fn latest(env: &TestEnv) -> Table {
 async fn set_default_partition_spec(env: &TestEnv, spec: UnboundPartitionSpec) -> Table {
     let current = latest(env).await;
     let current_location = current.metadata_location().unwrap().to_owned();
-    let metadata = TableMetadataBuilder::new_from_metadata(
-        current.metadata().clone(),
-        Some(current_location.clone()),
-    )
-    .add_partition_spec(spec)
-    .unwrap()
-    .set_default_partition_spec(TableMetadataBuilder::LAST_ADDED)
-    .unwrap()
-    .build()
-    .unwrap()
-    .metadata;
-    let location = MetadataLocation::from_str(&current_location)
+    let metadata =
+        TableMetadataBuilder::new_from_metadata(current.metadata().clone(), Some(current_location))
+            .add_partition_spec(spec)
+            .unwrap()
+            .set_default_partition_spec(TableMetadataBuilder::LAST_ADDED)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+    register_metadata(env, &current, metadata).await
+}
+
+pub(super) async fn register_metadata(
+    env: &TestEnv,
+    current: &Table,
+    metadata: iceberg::spec::TableMetadata,
+) -> Table {
+    let location = MetadataLocation::from_str(current.metadata_location().unwrap())
         .unwrap()
         .with_next_version();
     metadata
@@ -306,7 +312,7 @@ async fn set_default_partition_spec(env: &TestEnv, spec: UnboundPartitionSpec) -
 }
 
 /// `None` for an unpartitioned table, otherwise the partition whose `name` is `name`.
-fn partition_key_for(table: &Table, name: &str) -> Option<PartitionKey> {
+pub(super) fn partition_key_for(table: &Table, name: &str) -> Option<PartitionKey> {
     let spec = table.metadata().default_partition_spec();
     (!spec.is_unpartitioned()).then(|| {
         PartitionKey::new(
